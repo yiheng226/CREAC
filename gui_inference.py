@@ -96,7 +96,9 @@ def list_models(repo):
             return gr.update(choices=[], value=None), "❌ No models found"
         model_names = [os.path.dirname(p) if "/" in p else p for p in pth_files]
         model_names = [m for m in model_names if not m.startswith("k400_")]
-        return gr.update(choices=model_names, value=model_names[0] if model_names else None), f"✅ {len(model_names)} model(s)"
+        # Nothing pre-selected: choosing a model is what loads it.
+        return (gr.update(choices=model_names, value=None),
+                f"👆 Choose a model — it loads automatically.\n✅ {len(model_names)} model(s) available")
     except Exception as e:
         return gr.update(choices=[], value=None), f"❌ {e}"
 
@@ -143,8 +145,12 @@ def _html_behavior_toggles(cfg):
     return f"<div style='display:flex;flex-wrap:wrap;gap:4px;align-items:center;'>{items}</div>"
 
 def load_model_hf(repo, model_name):
-    if not model_name or not repo:
-        return "❌ Specify repo & model", U, "", "", U
+    # Loading happens when a model is chosen; an empty choice (e.g. the list
+    # being refreshed) is not an error — leave everything as it is.
+    if not model_name:
+        return U, U, U, U, U
+    if not repo:
+        return "❌ Specify repo", U, "", "", U
     try:
         if "/" in model_name or not model_name.endswith(".pth"):
             cfg_file = f"{model_name}/config.json"
@@ -173,8 +179,12 @@ def load_model_hf(repo, model_name):
         return f"❌ {e}", U, "", "", U
 
 def load_model_local(local_dir, pth_name):
-    if not pth_name or not local_dir:
-        return "❌ Select a local model", U, "", "", U
+    # Loading happens when a .pth is chosen; an empty choice (e.g. the list
+    # being refreshed after Scan) is not an error — leave everything as it is.
+    if not pth_name:
+        return U, U, U, U, U
+    if not local_dir:
+        return "❌ Enter the model folder path", U, "", "", U
     pth_path = os.path.join(local_dir, pth_name)
     if not os.path.exists(pth_path):
         return f"❌ File not found: {pth_path}", U, "", "", U
@@ -213,7 +223,9 @@ def scan_local_models(local_dir):
                     pth_files.append(os.path.join(f, sf))
     if not pth_files:
         return gr.update(choices=[], value=None), "❌ No .pth files found"
-    return gr.update(choices=pth_files, value=pth_files[0]), f"✅ {len(pth_files)} model(s) found"
+    # Nothing pre-selected: choosing a .pth is what loads it.
+    return (gr.update(choices=pth_files, value=None),
+            f"✅ {len(pth_files)} model(s) found\n👆 Choose one above — it loads automatically.")
 
 def on_toggle_change(enabled_behaviors):
     if not S["cfg"]:
@@ -236,12 +248,14 @@ def load_demo_inference(repo):
     """Download all files from HF demo/, scan videos, preview first one.
     Does NOT modify the video folder path textbox."""
     if not repo:
-        return "", gr.update(choices=[], value=None), "❌ Specify repo", None, "<p style='color:#aaa;'>Select a video</p>", gr.update(maximum=0, value=0), "", S["_cursor_data"]
+        S["_active_vdir"] = None
+        return "", gr.update(choices=[], value=None), "❌ Specify repo", None, "<p style='color:#aaa;'>Select a video</p>", gr.update(maximum=1, value=0), "", S["_cursor_data"]
     try:
         all_files = list_repo_files(repo)
         demo_files = [f for f in all_files if f.startswith("demo/") and f != "demo/"]
         if not demo_files:
-            return "", gr.update(choices=[], value=None), "❌ No files in demo/ folder", None, "", gr.update(maximum=0, value=0), "", S["_cursor_data"]
+            S["_active_vdir"] = None
+            return "", gr.update(choices=[], value=None), "❌ No files in demo/ folder", None, "", gr.update(maximum=1, value=0), "", S["_cursor_data"]
         os.makedirs(DEMO_LOCAL_DIR, exist_ok=True)
         for f in demo_files:
             local = hf_hub_download(repo_id=repo, filename=f)
@@ -252,7 +266,8 @@ def load_demo_inference(repo):
         # Scan for videos
         videos = sorted([f for f in os.listdir(DEMO_LOCAL_DIR) if _is_video(f)])
         if not videos:
-            return "", gr.update(choices=[], value=None), "⚠️ No videos in demo/", None, "", gr.update(maximum=0, value=0), "", S["_cursor_data"]
+            S["_active_vdir"] = None
+            return "", gr.update(choices=[], value=None), "⚠️ No videos in demo/", None, "", gr.update(maximum=1, value=0), "", S["_cursor_data"]
         # Store active dir in state
         S["_active_vdir"] = DEMO_LOCAL_DIR
         # Preview first video
@@ -270,9 +285,10 @@ def load_demo_inference(repo):
             T = 0; info = ""; img = None
         return ("", gr.update(choices=videos, value=vf),
                 f"✅ Demo loaded: {len(videos)} video(s)",
-                img, info, gr.update(maximum=max(T - 1, 0), value=0), "", S["_cursor_data"])
+                img, info, gr.update(maximum=max(T - 1, 1), value=0), "", S["_cursor_data"])
     except Exception as e:
-        return "", gr.update(choices=[], value=None), f"❌ {e}", None, "", gr.update(maximum=0, value=0), "", S["_cursor_data"]
+        S["_active_vdir"] = None
+        return "", gr.update(choices=[], value=None), f"❌ {e}", None, "", gr.update(maximum=1, value=0), "", S["_cursor_data"]
 
 def scan_videos_and_preview(vdir):
     """Load folder: scan videos and preview the first one.
@@ -282,14 +298,18 @@ def scan_videos_and_preview(vdir):
     two-tier progress card that batch inference uses.
     """
     empty = (gr.update(choices=[], value=None), "❌ Not found", None, "",
-             gr.update(maximum=0, value=0), "", S["_cursor_data"])
+             gr.update(maximum=1, value=0), "", S["_cursor_data"])
     if not vdir or not os.path.isdir(vdir):
+        # The video list is cleared, so nothing from an earlier folder may
+        # stay active (Batch inference would otherwise run the old folder).
+        S["_active_vdir"] = None
         yield "", *empty
         return
     v = _list_videos(vdir)
     if not v:
+        S["_active_vdir"] = None
         yield "", gr.update(choices=[], value=None), "❌ No videos", None, "", \
-              gr.update(maximum=0, value=0), "", S["_cursor_data"]
+              gr.update(maximum=1, value=0), "", S["_cursor_data"]
         return
     S["_active_vdir"] = vdir
 
@@ -330,7 +350,7 @@ def scan_videos_and_preview(vdir):
                          title="Loading", unit="files", show_rate=False,
                          done_label="✅ Loaded"),
            gr.update(choices=v, value=vf), f"✅ {len(v)} videos",
-           img, info, gr.update(maximum=max(T - 1, 0), value=0), "", S["_cursor_data"])
+           img, info, gr.update(maximum=max(T - 1, 1), value=0), "", S["_cursor_data"])
 
 # ====================== Pre-crop (YOLO) ======================
 
@@ -574,22 +594,28 @@ def _vdir(vdir_input):
     return S.get("_active_vdir") or vdir_input
 
 def on_video_select(vf):
-    """When user selects a video from dropdown, show first frame + set scrubber."""
+    """User picked a video in "Select video". Everything on screen (frame,
+    timeline, statistics, export preview, position text) switches to that
+    video — the same full redraw Previous/Next use. Videos without results
+    show a plain preview and no statistics. Returns the viewer outputs
+    (batch_prog … cursor_state, video_dd)."""
     vdir = S.get("_active_vdir")
+    if vf and S["results"].get(vf):
+        n = len(S["done"])
+        return _full(vf, 0, n, n)
+    # No results for this video: plain preview, nothing from another video.
+    S["cur"] = None; S["vr"] = None
+    S["_cursor_data"] = json.dumps({"T": 0, "names": [], "labels": []})
+    no_stats = "<p style='color:#aaa;'>Run inference on this video to see statistics</p>"
+    no_exp = "<p style='color:#aaa;font-size:13px;'>Run inference first</p>"
+    nav = "*Preview — no results for this video yet*" if vf else U
+    def out(info, img, slider):
+        return (U, info, img, "", no_stats, no_exp, nav, slider, S["_cursor_data"], U)
     if not vf or not vdir:
-        return None, "<p style='color:#aaa;'>Select a video</p>", gr.update(maximum=0, value=0), "", S["_cursor_data"]
-    # If we have inference results for this video, show full view
-    r = S["results"].get(vf)
-    if r:
-        S["cur"] = vf; S["vr"] = None; _update_cursor(vf)
-        T = r["total_frames"]
-        return (get_frame(vf, 0), frame_info_html(vf, 0),
-                gr.update(maximum=max(T - 1, 0), value=0),
-                html_timeline(vf), S["_cursor_data"])
-    # No results yet — just preview raw video
+        return out("<p style='color:#aaa;'>Select a video</p>", None, gr.update(maximum=1, value=0))
     vp = os.path.join(vdir, vf)
     if not os.path.exists(vp):
-        return None, "<p style='color:#aaa;'>Video not found</p>", gr.update(maximum=0, value=0), "", S["_cursor_data"]
+        return out("<p style='color:#aaa;'>Video not found</p>", None, gr.update(maximum=1, value=0))
     try:
         vr = VideoReader(vp, ctx=cpu(0))
         S["_preview_vr"] = vr; S["_preview_vf"] = vf
@@ -597,9 +623,9 @@ def on_video_select(vf):
         info = (f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
                 f"<span style='padding:4px 12px;border-radius:6px;background:rgba(180,180,180,0.7);color:white;font-size:13px;font-weight:600;'>Preview</span>"
                 f"<span style='font-size:12px;color:#666;'>F: 0/{T} | 0.00s/{T/fps:.2f}s</span></div>")
-        return vr[0].asnumpy(), info, gr.update(maximum=max(T - 1, 0), value=0), "", S["_cursor_data"]
+        return out(info, vr[0].asnumpy(), gr.update(maximum=max(T - 1, 1), value=0))
     except Exception as e:
-        return None, f"<p style='color:#aaa;'>Error: {e}</p>", gr.update(maximum=0, value=0), "", S["_cursor_data"]
+        return out(f"<p style='color:#aaa;'>Error: {e}</p>", None, gr.update(maximum=1, value=0))
 
 def get_frame(vf, fi):
     r = S["results"].get(vf)
@@ -631,16 +657,26 @@ def _update_cursor(vf):
 def _full(vf, fi=0, vd=0, vt=0):
     r = S["results"].get(vf)
     if not r:
-        e = ""; return e, e, None, e, e, e, "*No results*", gr.update(maximum=0, value=0), S["_cursor_data"]
+        e = ""; return e, e, None, e, e, e, "*No results*", gr.update(maximum=1, value=0), S["_cursor_data"], U
     S["cur"] = vf; S["vr"] = None
     if vf in S["done"]: S["idx"] = S["done"].index(vf)
     T = r["total_frames"]; _update_cursor(vf)
     return (html_progress(vd, vt, vf, T, T), frame_info_html(vf, fi), get_frame(vf, fi),
             html_timeline(vf), html_behavior(vf),
             html_export_preview(vf, "One-hot CSV (per-frame)"),
-            nav_md(), gr.update(maximum=max(T - 1, 0), value=0), S["_cursor_data"])
+            nav_md(), gr.update(maximum=max(T - 1, 1), value=0), S["_cursor_data"],
+            gr.update(value=vf))   # "Select video" always names the video on screen
 
 # ====================== Actions ======================
+
+# Leave every viewer output untouched (used when an action only reports an error).
+HOLD_VIEW = (U,) * 10   # batch_prog … cursor_state, video_dd
+
+def infer_msg_card(msg, color="#c0392b"):
+    """Message shown right under the inference buttons."""
+    return (f"<div style='background:#fff;border:1px solid {color};border-radius:8px;"
+            f"padding:8px 12px;font-size:13px;color:{color};font-weight:600;"
+            f"overflow-wrap:anywhere;'>{msg}</div>")
 
 def cancel_inference():
     S["_cancel_inference"] = True
@@ -649,8 +685,10 @@ def cancel_inference():
 def run_single(vf, num_workers, cache_local, skip=0):
     S["_cancel_inference"] = False
     vdir = S.get("_active_vdir")
-    if not S["model"]: yield "", "", None, "", "", "", "❌ Load model first", U, S["_cursor_data"]; return
-    if not vf or not vdir: yield "", "", None, "", "", "", "❌ Select video", U, S["_cursor_data"]; return
+    # Errors go under the inference buttons and leave the preview untouched.
+    if not S["model"]: yield (*HOLD_VIEW, infer_msg_card("❌ Load a model first")); return
+    if not vf or not vdir: yield (*HOLD_VIEW, infer_msg_card("❌ Load videos and select one first")); return
+    yield (*HOLD_VIEW, "")   # clear the previous message
     ws = S["cfg"]["backbone"]["num_frames"] if S.get("cfg") else None
 
     # Cache video to local if requested
@@ -660,13 +698,13 @@ def run_single(vf, num_workers, cache_local, skip=0):
         cached = cache_video_to_local(vp)
         if cached != vp:
             infer_vdir = os.path.dirname(cached)
-            yield "<p style='font-size:13px;color:#888;'>📦 Cached to local disk</p>", U, U, U, U, U, U, U, U
+            yield "<p style='font-size:13px;color:#888;'>📦 Cached to local disk</p>", U, U, U, U, U, U, U, U, U, U
 
     t0 = time.perf_counter()
     result = None
     for msg in infer_video_gen(infer_vdir, vf, S["model"], S["cfg"], S["disabled_classes"], skip=int(skip or 0)):
         if S["_cancel_inference"]:
-            yield "<p style='color:#e74c3c;font-weight:600;'>⛔ Inference cancelled.</p>", U, U, U, U, U, U, U, U
+            yield "<p style='color:#e74c3c;font-weight:600;'>⛔ Inference cancelled.</p>", U, U, U, U, U, U, U, U, U, U
             print(f"⛔ Inference cancelled: {vf}")
             return
         if isinstance(msg, dict): result = msg
@@ -675,24 +713,26 @@ def run_single(vf, num_workers, cache_local, skip=0):
             yield html_progress(0, 1, vf, pd_, pt_,
                                 elapsed=time.perf_counter()-t0,
                                 title="Preprocessing", unit="steps",
-                                show_rate=False), U, U, U, U, U, U, U, U
+                                show_rate=False), U, U, U, U, U, U, U, U, U, U
         else:
             wd, wt = msg
-            yield html_progress(0, 1, vf, wd, wt, ws=ws, elapsed=time.perf_counter()-t0), U, U, U, U, U, U, U, U
+            yield html_progress(0, 1, vf, wd, wt, ws=ws, elapsed=time.perf_counter()-t0), U, U, U, U, U, U, U, U, U, U
     # Store result with original video path so frame preview works
     if result and cache_local:
         result["video_path"] = os.path.join(vdir, vf)
     S["results"][vf] = result
     if vf not in S["done"]: S["done"].append(vf)
-    yield _full(vf, 0, 1, 1)
+    yield (*_full(vf, 0, 1, 1), U)
 
 def run_batch(num_workers, cache_local, skip=0):
     S["_cancel_inference"] = False
     vdir = S.get("_active_vdir")
-    if not S["model"]: yield "", "", None, "", "", "", "❌ Load model first", U, S["_cursor_data"], ""; return
-    if not vdir or not os.path.isdir(vdir): yield "", "", None, "", "", "", "❌ Load videos first", U, S["_cursor_data"], ""; return
+    # Errors go under the inference buttons and leave the preview untouched.
+    if not S["model"]: yield (*HOLD_VIEW, U, infer_msg_card("❌ Load a model first")); return
+    if not vdir or not os.path.isdir(vdir): yield (*HOLD_VIEW, U, infer_msg_card("❌ Load a video folder first")); return
     vids = _list_videos(vdir)
-    if not vids: yield "", "", None, "", "", "", "❌ No videos", U, S["_cursor_data"], ""; return
+    if not vids: yield (*HOLD_VIEW, U, infer_msg_card("❌ No videos in the loaded folder")); return
+    yield (*HOLD_VIEW, U, "")   # clear the previous message
     ws = S["cfg"]["backbone"]["num_frames"] if S.get("cfg") else None
     total = len(vids); blog = []
 
@@ -703,7 +743,7 @@ def run_batch(num_workers, cache_local, skip=0):
         for ci, vf in enumerate(vids):
             if S["_cancel_inference"]:
                 blog.append(f"⛔ Cancelled during caching")
-                yield "<p style='color:#e74c3c;font-weight:600;'>⛔ Cancelled.</p>", U, U, U, U, U, U, U, U, "\n".join(blog)
+                yield "<p style='color:#e74c3c;font-weight:600;'>⛔ Cancelled.</p>", U, U, U, U, U, U, U, U, U, "\n".join(blog), U
                 return
             vp = os.path.join(vdir, vf)
             cached = cache_video_to_local(vp)
@@ -717,13 +757,13 @@ def run_batch(num_workers, cache_local, skip=0):
                                  elapsed=elapsed, title="Loading from Drive",
                                  unit="files", show_rate=False,
                                  done_label="✅ Loaded"),
-                   U, U, U, U, U, U, U, U, U)
+                   U, U, U, U, U, U, U, U, U, U, U)
         blog.append(f"📦 Cached {len(cache_map)} video(s) to local disk")
 
     for vi, vf in enumerate(vids):
         if S["_cancel_inference"]:
             blog.append(f"⛔ Cancelled at video {vi}/{total}")
-            yield "<p style='color:#e74c3c;font-weight:600;'>⛔ Batch cancelled.</p>", U, U, U, U, U, U, U, U, "\n".join(blog)
+            yield "<p style='color:#e74c3c;font-weight:600;'>⛔ Batch cancelled.</p>", U, U, U, U, U, U, U, U, U, "\n".join(blog), U
             print(f"⛔ Batch inference cancelled at video {vi}/{total}")
             return
         infer_vdir = cache_map.get(vf, vdir)
@@ -732,7 +772,7 @@ def run_batch(num_workers, cache_local, skip=0):
         for msg in infer_video_gen(infer_vdir, vf, S["model"], S["cfg"], S["disabled_classes"], skip=int(skip or 0)):
             if S["_cancel_inference"]:
                 blog.append(f"⛔ Cancelled during {vf}")
-                yield "<p style='color:#e74c3c;font-weight:600;'>⛔ Batch cancelled.</p>", U, U, U, U, U, U, U, U, "\n".join(blog)
+                yield "<p style='color:#e74c3c;font-weight:600;'>⛔ Batch cancelled.</p>", U, U, U, U, U, U, U, U, U, "\n".join(blog), U
                 print(f"⛔ Batch inference cancelled during {vf}")
                 return
             if isinstance(msg, dict): result = msg
@@ -741,10 +781,10 @@ def run_batch(num_workers, cache_local, skip=0):
                 yield html_progress(vi, total, vf, pd_, pt_,
                                     elapsed=time.perf_counter()-t0,
                                     title="Preprocessing", unit="steps",
-                                    show_rate=False), U, U, U, U, U, U, U, U, U
+                                    show_rate=False), U, U, U, U, U, U, U, U, U, U, U
             else:
                 wd, wt = msg
-                yield html_progress(vi, total, vf, wd, wt, ws=ws, elapsed=time.perf_counter()-t0), U, U, U, U, U, U, U, U, U
+                yield html_progress(vi, total, vf, wd, wt, ws=ws, elapsed=time.perf_counter()-t0), U, U, U, U, U, U, U, U, U, U, U
         # Store with original path for frame preview
         if result and vf in cache_map:
             result["video_path"] = os.path.join(vdir, vf)
@@ -758,8 +798,8 @@ def run_batch(num_workers, cache_local, skip=0):
                frame_info_html(vf, 0), get_frame(vf, 0),
                html_timeline(vf), html_behavior(vf),
                html_export_preview(vf, "One-hot CSV (per-frame)"),
-               nav_md(), gr.update(maximum=max(T - 1, 0), value=0),
-               S["_cursor_data"], "\n".join(blog))
+               nav_md(), gr.update(maximum=max(T - 1, 1), value=0),
+               S["_cursor_data"], gr.update(value=vf), "\n".join(blog), U)
 
 def on_scrub(fi):
     fi = int(fi)
@@ -776,7 +816,7 @@ def on_scrub(fi):
 
 def do_nav(direction):
     d = S["done"]
-    if not d: return "", "", None, "", "", "", "*No results*", gr.update(), S["_cursor_data"]
+    if not d: return U, U, U, U, U, U, "*No results*", U, U, U
     if direction == "prev": S["idx"] = max(0, S["idx"] - 1)
     else: S["idx"] = min(len(d) - 1, S["idx"] + 1)
     return _full(d[S["idx"]], 0, len(d), len(d))
@@ -807,8 +847,9 @@ def _exp_boris(vf, od):
     return f"✅ {p}"
 
 def do_export_cur(vf, od, fmt):
-    vf = S["cur"]
-    if not vf: return "❌"
+    # Export the video named in "Select video" (it always matches the screen).
+    if not vf: return "❌ Select a video first"
+    if not S["results"].get(vf): return f"❌ {vf}: no results yet — run inference first"
     return _exp_onehot(vf, od) if fmt == "One-hot CSV (per-frame)" else _exp_boris(vf, od)
 
 def do_export_all(od, fmt):
@@ -996,6 +1037,18 @@ def _do_ethogram_zip(od):
     return tmp_zip, "\n".join(log)
 
 
+def on_page_open():
+    """A freshly opened / reloaded page shows no model, no folder, no results
+    and every behavior active — reset the program state to match, so nothing
+    invisible (old model, old folder, behaviors switched off earlier) is used.
+    A run still going from before the reload is stopped."""
+    S.update({"model": None, "cfg": None, "results": {}, "cur": None, "vr": None,
+              "done": [], "idx": 0, "_active_vdir": None, "model_source": None,
+              "disabled_classes": set(), "_cancel_inference": True,
+              "_preview_vr": None, "_preview_vf": None,
+              "_cursor_data": json.dumps({"T": 0, "names": [], "labels": []})})
+
+
 # ====================== Cursor JS ======================
 
 CURSOR_JS = """
@@ -1073,6 +1126,10 @@ label, .gr-input-label, span[data-testid="block-info"] {
     color: #000000 !important;
     font-weight: 600 !important;
 }
+/* 推論按鈕下方的訊息區：沒有訊息時不要顯示成一條空白長條（訊息本身自帶白底框） */
+#infer_msg { background: transparent !important; padding: 0 !important;
+             border: 0 !important; box-shadow: none !important; }
+
 /* 分頁內容緊貼分頁列：去掉上方間隙、上緣不要圓角，讓它跟分頁列連成一體 */
 .tabitem {
     padding-top: 0 !important;
@@ -1098,21 +1155,18 @@ with gr.Blocks(title="Animal Behavior Inference", theme=GREEN_THEME, css=CUSTOM_
                         repo_in = gr.Textbox(value=HF_REPO_ID, label="HF Repo ID", interactive=True)
                         hf_model_dd = gr.Dropdown(label="Model", choices=[], interactive=True)
                         model_st = gr.Textbox(label="Model status", interactive=False, lines=5)
-                    hf_load_btn = gr.Button("📥 Load model", variant="primary")
                 with gr.TabItem("💾 Local folder"):
                     with gr.Group():
                         local_dir_in = gr.Textbox(label="Model folder path", value=DEFAULT_LOCAL_MODEL_DIRS[0] if DEFAULT_LOCAL_MODEL_DIRS else "", interactive=True)
                         local_model_dd = gr.Dropdown(label="Model (.pth)", choices=[], interactive=True)
                         model_st_local = gr.Textbox(label="Model status", interactive=False, lines=5)
-                    with gr.Row():
-                        local_scan_btn = gr.Button("🔍 Scan folder", variant="secondary", size="sm")
-                        local_load_btn = gr.Button("📥 Load model", variant="primary")
+                    local_scan_btn = gr.Button("🔍 Scan folder", variant="secondary", size="sm")
             gr.Markdown("---")
             gr.Markdown("### ② Load video folder")
+            demo_btn = gr.Button("🎯 Load Demo", variant="secondary", size="sm")
             with gr.Group():
                 vdir_in = gr.Textbox(label="Video folder path", value=DEFAULT_VIDEO_DIR)
                 scan_st = gr.Textbox(label="Folder status", interactive=False, lines=1)
-            demo_btn = gr.Button("🎯 Load Demo", variant="secondary", size="sm")
             load_folder_btn = gr.Button("📂 Load folder", variant="secondary")
 
             gr.Markdown("---")
@@ -1163,6 +1217,8 @@ with gr.Blocks(title="Animal Behavior Inference", theme=GREEN_THEME, css=CUSTOM_
             batch_btn = gr.Button("📦 Batch inference (all videos)", variant="primary", size="lg")
             run_btn = gr.Button("🚀 Run inference (single)", variant="secondary")
             cancel_btn = gr.Button("⛔ Cancel inference", variant="stop")
+            # Errors from the inference buttons appear right here.
+            infer_msg = gr.HTML("", elem_id="infer_msg")
             gr.Markdown("---")
             gr.Markdown("### ④ Export")
             with gr.Tabs():
@@ -1190,10 +1246,13 @@ with gr.Blocks(title="Animal Behavior Inference", theme=GREEN_THEME, css=CUSTOM_
                     eth_file = gr.File(label="ethograms.zip", interactive=False)
                     eth_log = gr.Textbox(label="Ethogram log", interactive=False, lines=4)
 
+    # A reloaded page starts clean — program state is reset to match it.
+    demo.load(on_page_open, None, None)
     demo.load(list_models, [repo_in], [hf_model_dd, model_st])
-    hf_load_btn.click(load_model_hf, [repo_in, hf_model_dd], [model_st, behavior_toggles, toggle_label_html, infer_info_html, skip_in])
+    # Choosing a model in either dropdown loads it right away (no Load button).
+    hf_model_dd.input(load_model_hf, [repo_in, hf_model_dd], [model_st, behavior_toggles, toggle_label_html, infer_info_html, skip_in])
     local_scan_btn.click(scan_local_models, [local_dir_in], [local_model_dd, model_st_local])
-    local_load_btn.click(load_model_local, [local_dir_in, local_model_dd], [model_st_local, behavior_toggles, toggle_label_html, infer_info_html, skip_in])
+    local_model_dd.input(load_model_local, [local_dir_in, local_model_dd], [model_st_local, behavior_toggles, toggle_label_html, infer_info_html, skip_in])
     skip_in.change(on_skip_change, [skip_in], [infer_info_html])
     behavior_toggles.change(on_toggle_change, [behavior_toggles], [toggle_status])
 
@@ -1212,25 +1271,41 @@ with gr.Blocks(title="Animal Behavior Inference", theme=GREEN_THEME, css=CUSTOM_
         [run_crop_btn] + load_outputs,
     )
 
-    # Video selection triggers preview (frame + scrubber setup)
-    video_dd.change(on_video_select, [video_dd], [frame_img, info_html, scrubber, timeline_html, cursor_state])
+    # Viewer outputs; video_dd is last so "Select video" follows what is shown.
+    out_view = [batch_prog, info_html, frame_img, timeline_html, behavior_html, exp_prev, nav_md_out, scrubber, cursor_state, video_dd]
 
-    out9 = [batch_prog, info_html, frame_img, timeline_html, behavior_html, exp_prev, nav_md_out, scrubber, cursor_state]
-    out10 = out9 + [batch_log_tb]
+    # Video selection by the user triggers preview (frame + scrubber setup).
+    # .input, not .change: the app itself also sets this dropdown to the video
+    # being shown, and that must not trigger a second redraw.
+    video_dd.input(on_video_select, [video_dd], out_view)
 
-    run_btn.click(run_single, [video_dd, nw_in, cache_local_cb, skip_in], out9) \
+
+    run_btn.click(run_single, [video_dd, nw_in, cache_local_cb, skip_in], out_view + [infer_msg]) \
            .then(render_ethograms_gallery, None, eth_imgs)
-    batch_btn.click(run_batch, [nw_in, cache_local_cb, skip_in], out10) \
+    batch_btn.click(run_batch, [nw_in, cache_local_cb, skip_in], out_view + [batch_log_tb, infer_msg]) \
              .then(render_ethograms_gallery, None, eth_imgs)
     cancel_btn.click(cancel_inference, [], [batch_prog])
     scrubber.input(fn=None, inputs=[scrubber, cursor_state], outputs=[scrubber], js=CURSOR_JS)
     scrubber.change(on_scrub, inputs=[scrubber], outputs=[frame_img, info_html])
-    prev_btn.click(lambda: do_nav("prev"), [], out9)
-    next_btn.click(lambda: do_nav("next"), [], out9)
+    prev_btn.click(lambda: do_nav("prev"), [], out_view)
+    next_btn.click(lambda: do_nav("next"), [], out_view)
     exp_fmt.change(update_export_preview, [exp_fmt], [exp_prev])
     exp_cur.click(do_export_cur, [video_dd, out_dir, exp_fmt], [exp_log])
     exp_all.click(do_export_all, [out_dir, exp_fmt], [exp_log])
     eth_btn.click(do_ethogram_zip, [out_dir], [eth_file, eth_log])
+
+    # Force LIGHT mode (same as the training GUI). In a dark-mode browser the
+    # input boxes turn dark navy while the custom CSS keeps text black, which
+    # made paths and status messages unreadable.
+    demo.load(None, None, None, js="""
+      () => {
+        const url = new URL(window.location.href);
+        if (url.searchParams.get('__theme') !== 'light') {
+          url.searchParams.set('__theme', 'light');
+          window.location.replace(url.href);
+        }
+      }
+    """)
 
 if __name__ == "__main__":
     demo.launch(debug=True, share=True)
