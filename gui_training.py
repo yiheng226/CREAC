@@ -508,9 +508,12 @@ def list_models(repo):
         except Exception as e:
             hf_err = str(e)
         names = builtin_names + hf_names
-        msg = f"✅ {len(builtin_names)} builtin + {len(hf_names)} HF model(s)"
+        msg = (f"👆 Choose a base model — it loads automatically.\n"
+               f"{len(builtin_names)} builtin + {len(hf_names)} HF model(s) available")
         if hf_err: msg += f"  (HF list failed: {hf_err})"
-        return gr.update(choices=names, value=names[0] if names else None), msg
+        # Nothing is pre-selected: selecting is what loads a model, so a
+        # pre-filled but unloaded choice would be misleading.
+        return gr.update(choices=names, value=None), msg
     except Exception as e:
         # Never let this surface as a component "Error" on page load.
         return gr.update(choices=[], value=None), f"⚠️ Model list error: {e}"
@@ -1390,7 +1393,7 @@ MAPPER_JS = r"""
   if (window.__lmReady) return;
   window.__lmReady = true;
   (function(){
-  let left=[], right=[], links={}, pending=null, seq=100, MODE="new", LOCKED=false;
+  let left=[], right=[], links={}, pending=null, seq=100, MODE="new", LOCKED=false, MODEL_LOADED=false;
   let dragFrom=null, justDragged=false;
 
   function findBridge(){
@@ -1536,7 +1539,10 @@ MAPPER_JS = r"""
     const unset=left.filter((n,i)=>links[i]===undefined);
     const rightClasses=right.filter(r=>r.kind==="class").length;
     let hint;
-    if(LOCKED && rightClasses===0){
+    if(LOCKED && rightClasses===0 && MODEL_LOADED){
+      hint='<span class="lm-warn">⚠ This model has no built-in classes — '
+           +'switch Head type to "New head".</span>';
+    } else if(LOCKED && rightClasses===0){
       hint='<span class="lm-warn">⚠ Pretrain head selected but no model loaded yet — '
            +'load a pretrained model to see its classes.</span>';
     } else {
@@ -1591,6 +1597,7 @@ MAPPER_JS = r"""
   // Python → JS: seed the widget from the current scan / head mode
   window.lmInit=function(cfg){
     left=cfg.left||[]; MODE=cfg.mode||"new"; LOCKED=!!cfg.locked;
+    MODEL_LOADED=!!cfg.model_loaded;
     right=(cfg.right||[]).map((o,k)=>({id:"r"+k,name:o.name,kind:o.kind}));
     links={};
     left.forEach((nm,i)=>{
@@ -1660,7 +1667,8 @@ def _mapper_init_js(data_labels, head_mode, pretrained_names, dd_values):
             links[nm] = None
 
     cfg = {"left": list(data_labels), "right": right, "links": links,
-           "mode": "pre" if locked else "new", "locked": locked}
+           "mode": "pre" if locked else "new", "locked": locked,
+           "model_loaded": S.get("model") is not None}
     return _json.dumps(cfg)
 
 
@@ -1947,6 +1955,36 @@ def html_cache_progress(done, total, current_name, mb_done=0, elapsed=None):
         rate = f" · {mb_done/elapsed:.1f} MB/s"
     cur_str = f"Current: {current_name}" if current_name and done < total else "Ready"
     return f"<div style='background:#fff;border:1px solid #e0e0e0;border-radius:8px;padding:10px 14px;'><div style='display:flex;justify-content:space-between;margin-bottom:4px;'><span style='font-size:13px;font-weight:500;'>Preparing — {label}</span><span style='font-size:12px;color:#888;'>{done}/{total} videos{rate}</span></div><div style='height:8px;background:#eee;border-radius:4px;overflow:hidden;margin-bottom:10px;'><div style='width:{pct:.1f}%;height:100%;background:{color};border-radius:4px;transition:width 0.3s;'></div></div><div style='font-size:12px;color:#666;'>{cur_str}</div></div>"
+
+def train_msg_card(msg, color="#c0392b"):
+    """Message shown right under the Start / Cancel training buttons."""
+    return (f"<div style='background:#fff;border:1px solid {color};border-radius:8px;"
+            f"padding:8px 12px;font-size:13px;color:{color};font-weight:600;"
+            f"overflow-wrap:anywhere;'>{msg}</div>")
+
+
+def train_done_card(odir, log, has_val):
+    """After training: where the files are and which one to use for inference.
+    The recommended epoch is the same one marked 'best' in Validation results
+    (highest F1-macro); without validation data it is the last epoch."""
+    if not log:
+        return ""
+    if has_val:
+        pick = max(range(len(log)), key=lambda i: log[i]["f1"])
+        why = f"best F1-macro, epoch {log[pick]['epoch']}"
+    else:
+        pick = len(log) - 1
+        why = f"no validation data, so the last epoch ({log[pick]['epoch']})"
+    pth = os.path.basename(log[pick]["path"])
+    cfgf = os.path.basename(log[pick].get("config_path") or pth.replace(".pth", "_config.json"))
+    return ("<div style='background:#fff;border:1px solid #2e7d32;border-radius:8px;"
+            "padding:8px 12px;font-size:13px;line-height:1.6;overflow-wrap:anywhere;'>"
+            "<div style='color:#2e7d32;font-weight:700;'>✅ Training finished</div>"
+            f"<div><b>Saved in:</b> <code>{odir}</code></div>"
+            f"<div><b>Use for inference:</b> <code>{pth}</code> ({why})</div>"
+            f"<div style='font-size:12px;'>Keep <code>{cfgf}</code> in the same folder — "
+            "the inference notebook reads it automatically.</div></div>")
+
 
 def html_val_card(epoch,loss,f1,mAP,f1_per,ap_per,names,prec_per=None,rec_per=None,is_best=False):
     brd="border:2px solid var(--color-border-info);" if is_best else "border:0.5px solid var(--color-border-tertiary);"
@@ -2381,6 +2419,7 @@ def auto_preprocess_before_train(pp_enabled, yolo_path, vdir, drive_out,
         yield gr.update()
         return
     last = None
+    vdir = training_data_dirs(vdir, vdir)[0]
     for status, _btn in run_preprocess_training(
             yolo_path, vdir, drive_out, crop_padding, use_sep_val, val_vdir):
         last = status
@@ -2389,9 +2428,24 @@ def auto_preprocess_before_train(pp_enabled, yolo_path, vdir, drive_out,
         yield last
 
 
+def training_data_dirs(vdir, ldir):
+    """Folders Start training should read. After 'Load Demo' this is the demo
+    folder, not the path boxes (which Load Demo leaves untouched)."""
+    if S.get("_demo_active"):
+        return DEMO_LOCAL_DIR, DEMO_LOCAL_DIR
+    return vdir, ldir
+
+
+def load_folder(vdir, ldir, val_pct, val_seed, head_mode, *dd_vals):
+    """'Load folder' button: the user's own folders replace any loaded demo."""
+    S["_demo_active"] = False
+    return do_scan_and_preview(vdir, ldir, val_pct, val_seed, head_mode, *dd_vals)
+
+
 def rescan_after_preprocess(vdir, ldir, val_pct, val_seed, head_mode, *dd_vals):
     """Re-scan so scan_data points at cropped clips (used after auto-preprocess
     on Start training). Mirrors do_scan_and_preview's first output only."""
+    vdir, ldir = training_data_dirs(vdir, ldir)
     outs = do_scan_and_preview(vdir, ldir, val_pct, val_seed, head_mode, *dd_vals)
     return outs
 
@@ -2409,6 +2463,8 @@ def run_training(repo,mname,vdir,ldir,odir,head_mode,
                  *dd_vals):
     S["_cancel_training"] = False
     S["_training_active"] = True
+    vdir, ldir = training_data_dirs(vdir, ldir)
+    yield U, U, ""   # clear the previous message under the Start button
     try:
         lr=float(lr_str); val_ratio=float(val_pct)/100.0; n_epochs=int(n_epochs)
         batch_sz=int(batch_sz)
@@ -2424,10 +2480,10 @@ def run_training(repo,mname,vdir,ldir,odir,head_mode,
         aug_contrast=float(aug_contrast); aug_saturation=float(aug_saturation)
         aug_mult=int(aug_mult)
         aug_excluded_classes=list(aug_excluded_classes) if aug_excluded_classes else []
-    except Exception as e: yield f"❌ Invalid params: {e}",U; return
+    except Exception as e: yield U,U,train_msg_card(f"❌ Invalid params: {e}"); return
 
-    if not S["model"] or not S["cfg"]: yield "❌ Load model first",U; return
-    if not S["scan_data"]: yield "❌ Load data first",U; return
+    if not S["model"] or not S["cfg"]: yield U,U,train_msg_card("❌ Load model first"); return
+    if not S["scan_data"]: yield U,U,train_msg_card("❌ Load data first"); return
 
     cfg=S["cfg"]; data_labels=S["label_names"]
     pretrained_names=cfg["class_names"]
@@ -2471,7 +2527,7 @@ def run_training(repo,mname,vdir,ldir,odir,head_mode,
         eff_val_ldir = val_ldir if val_ldir else ldir
         val_entries, vmsg = scan_val_folder(val_vdir, eff_val_ldir)
         if not val_entries:
-            yield f"<p style='color:#e74c3c;font-weight:600;'>❌ {vmsg}</p>", U
+            yield U, U, train_msg_card(vmsg if str(vmsg).startswith("❌") else f"❌ {vmsg}")
             return
         data = list(data) + val_entries
         tidx = list(range(len(S["scan_data"])))
@@ -2491,10 +2547,10 @@ def run_training(repo,mname,vdir,ldir,odir,head_mode,
         cache_t0 = time.perf_counter()
         mb_done = 0.0
         # Show 0/N immediately so user knows something started
-        yield html_cache_progress(0, n_total, data[used_idxs[0]]["vf"]),"<p style='color:#aaa;'>Caching...</p>"
+        yield html_cache_progress(0, n_total, data[used_idxs[0]]["vf"]),"<p style='color:#aaa;'>Caching...</p>",U
         for i, di in enumerate(used_idxs):
             if S["_cancel_training"]:
-                yield "<p style='color:#e74c3c;font-weight:600;'>⛔ Training cancelled by user.</p>", U
+                yield "<p style='color:#e74c3c;font-weight:600;'>⛔ Training cancelled by user.</p>", U, U
                 print("⛔ Training cancelled by user.")
                 return
             d = data[di]
@@ -2512,12 +2568,12 @@ def run_training(repo,mname,vdir,ldir,odir,head_mode,
             yield html_cache_progress(i+1, n_total,
                                       data[used_idxs[i+1]]["vf"] if i+1 < n_total else "",
                                       mb_done=mb_done,
-                                      elapsed=time.perf_counter()-cache_t0), U
+                                      elapsed=time.perf_counter()-cache_t0), U, U
 
     # Now (possibly cached) paths can be collected
     vps=[d["vp"] for d in data]; lps=[d["lp"] for d in data]
 
-    yield html_progress(0,n_epochs,0,0,"building dataset...",ws=ws),"<p style='color:#aaa;'>Building...</p>"
+    yield html_progress(0,n_epochs,0,0,"building dataset...",ws=ws),"<p style='color:#aaa;'>Building...</p>",U
 
     # Online augmentation: uses the `random` module globally so each DataLoader
     # worker (seeded via worker_init_fn below) gets its own stream, and every
@@ -2535,7 +2591,7 @@ def run_training(repo,mname,vdir,ldir,odir,head_mode,
     train_ds=SlidingWindowDataset([vps[i] for i in tidx],[lps[i] for i in tidx],ws,stride_val,cfg,new_nc,label_map,skip=skip,augment=aug)
     val_ds=SlidingWindowDataset([vps[i] for i in vidx],[lps[i] for i in vidx],ws,stride_val,cfg,new_nc,label_map,skip=skip) if vidx else None
 
-    if len(train_ds)==0: yield "❌ No training windows created.",""; return
+    if len(train_ds)==0: yield U,"",train_msg_card("❌ No training windows created."); return
 
     # ----- Class balancing: duplicate sample-list entries for selected classes -----
     # Note: only the (video_path, frame_indices, label) tuples are duplicated —
@@ -2593,14 +2649,14 @@ def run_training(repo,mname,vdir,ldir,odir,head_mode,
 
     for ep in range(n_epochs):
         if S["_cancel_training"]:
-            yield "<p style='color:#e74c3c;font-weight:600;'>⛔ Training cancelled by user.</p>", U
+            yield "<p style='color:#e74c3c;font-weight:600;'>⛔ Training cancelled by user.</p>", U, U
             print("⛔ Training cancelled by user.")
             return
         model.train(); rl=0.0; optimizer.zero_grad(set_to_none=True); nb=len(train_loader)
         ep_t0=time.perf_counter()
         for bi,(vids,tgts) in enumerate(train_loader):
             if S["_cancel_training"]:
-                yield "<p style='color:#e74c3c;font-weight:600;'>⛔ Training cancelled by user.</p>", U
+                yield "<p style='color:#e74c3c;font-weight:600;'>⛔ Training cancelled by user.</p>", U, U
                 print("⛔ Training cancelled by user.")
                 return
             vids=vids.to(device); tgts=tgts.to(device)
@@ -2610,7 +2666,7 @@ def run_training(repo,mname,vdir,ldir,odir,head_mode,
             rl+=loss.item()*accum*vids.size(0)
             if (bi+1)%5==0 or bi==nb-1:
                 wd=min((bi+1)*batch_sz,total_win)
-                yield html_progress(ep,n_epochs,wd,total_win,"training",ws=ws,elapsed=time.perf_counter()-ep_t0),U
+                yield html_progress(ep,n_epochs,wd,total_win,"training",ws=ws,elapsed=time.perf_counter()-ep_t0),U,U
 
         scheduler.step(); ep_loss=rl/len(train_ds)
         f1m=0; mAP=0; f1p=[]; app=[]; precp=[]; recp=[]
@@ -2628,7 +2684,7 @@ def run_training(repo,mname,vdir,ldir,odir,head_mode,
                     apr_.extend(pr.detach().cpu().numpy())
                     if (vi+1)%5==0 or vi==nb_val-1:
                         vd=min((vi+1)*batch_sz,val_total)
-                        yield html_progress(ep,n_epochs,vd,val_total,"validating",ws=ws,elapsed=time.perf_counter()-val_t0),U
+                        yield html_progress(ep,n_epochs,vd,val_total,"validating",ws=ws,elapsed=time.perf_counter()-val_t0),U,U
             f1p=f1_score(al_,ap_,average=None,labels=list(range(new_nc)),zero_division=0).tolist()
             f1m=f1_score(al_,ap_,average="macro",zero_division=0)
             precp=precision_score(al_,ap_,average=None,labels=list(range(new_nc)),zero_division=0).tolist()
@@ -2721,11 +2777,12 @@ def run_training(repo,mname,vdir,ldir,odir,head_mode,
                 }
             except Exception as e:
                 print(f"⚠️ Could not store val windows: {e}")
-        yield html_progress(ep+1,n_epochs,total_win,total_win,"done",ws=ws),build_val_html(S["train_log"],new_names)
+        yield html_progress(ep+1,n_epochs,total_win,total_win,"done",ws=ws),build_val_html(S["train_log"],new_names),U
 
     with open(os.path.join(odir,"training_log.json"),"w") as f: json.dump(S["train_log"],f,indent=2)
     print("✅ Training complete!")
     S["_training_active"] = False
+    yield U, U, train_done_card(odir, S["train_log"], has_val=bool(vidx))
 
 # ====================== Cursor JS ======================
 
@@ -2790,7 +2847,9 @@ CUSTOM_CSS = """
     --block-background-fill: #ffffff !important;
     --border-color-primary: #555555 !important;
 }
-.gradio-container input,
+/* checkboxes / radios are excluded: their tick is drawn with a background
+   image + fill colour, so forcing a white background hid every tick */
+.gradio-container input:not([type="checkbox"]):not([type="radio"]),
 .gradio-container textarea,
 .gradio-container select,
 .gradio-container input[type="text"],
@@ -2827,6 +2886,13 @@ input, textarea, select,
 .gradio-container h2 { font-size: 22px !important; font-weight: 700 !important; }
 .gradio-container h3 { font-size: 18px !important; font-weight: 700 !important; }
 
+/* Validation-result tabs live in the narrow right column; with Gradio's
+   default padding the 2nd and 3rd tab were pushed into the "⋯" menu.
+   Compact tab buttons so Per-epoch / Threshold / Ethogram all stay visible. */
+#val_tabs .tab-container button {
+    padding: 0 6px !important; font-size: 12px !important;
+}
+
 /* component labels: black and bold */
 label, .gr-input-label, span[data-testid="block-info"] {
     color: #000000 !important; font-weight: 600 !important;
@@ -2860,9 +2926,32 @@ def load_demo_training(repo, val_pct, val_seed, head_mode, *dd_vals):
             if not os.path.exists(dest) or os.path.getsize(dest) != os.path.getsize(local):
                 shutil.copy2(local, dest)
         # Now run the same scan logic with demo dir.
-        return do_scan_and_preview(DEMO_LOCAL_DIR, DEMO_LOCAL_DIR, val_pct, val_seed, head_mode, *dd_vals)
+        outs = do_scan_and_preview(DEMO_LOCAL_DIR, DEMO_LOCAL_DIR, val_pct, val_seed, head_mode, *dd_vals)
+        # Remember that the loaded data is the demo, so Start training uses the
+        # demo folder instead of the (untouched) path boxes.
+        if str(outs[0]).startswith("✅"):
+            S["_demo_active"] = True
+        return outs
     except Exception as e:
         return empty(f"❌ {e}")
+
+def on_model_selected(repo, mname, head_mode):
+    """Picking a model in the dropdown loads it right away. Built-in backbones
+    have no trained head (no classes), so Head type switches to 'New head'."""
+    status = load_pretrained(repo, mname)
+    if mname in BUILTIN_MODELS and status.startswith("✅") and head_mode != "New head":
+        return status, gr.update(value="New head")
+    return status, gr.update()
+
+
+def on_page_open(val_pct, val_seed):
+    """A freshly opened / reloaded page shows 'separate validation folder'
+    unticked, so the training state must match that."""
+    S["_sep_val_active"] = False
+    S["_val_preview"] = None
+    if S.get("scan_data"):
+        compute_split(val_pct, val_seed)
+
 
 # ====================== GUI ======================
 
@@ -3081,9 +3170,9 @@ with gr.Blocks(title="Training", theme=YELLOW_THEME, css=CUSTOM_CSS) as demo:
             with gr.Group():
                 model_dd=gr.Dropdown(label="Base model",choices=[],interactive=True)
                 model_st=gr.Textbox(label="Status",interactive=False,lines=4)
-            load_btn=gr.Button("📥 Load pretrained",variant="primary")
             gr.Markdown("---")
             gr.Markdown("### ② Load data")
+            demo_btn=gr.Button("🎯 Load Demo",variant="secondary",size="sm")
             vdir_in=gr.Textbox(label="Video directory",value=DEFAULT_VIDEO_DIR,
                 placeholder="e.g. /content/drive/My Drive/videos/train/")
             with gr.Group():
@@ -3103,7 +3192,7 @@ with gr.Blocks(title="Training", theme=YELLOW_THEME, css=CUSTOM_CSS) as demo:
                     placeholder="e.g. /content/drive/My Drive/labels_val/")
                 gr.Markdown("<p style='font-size:12px;color:#888;'>When enabled, the "
                             "Validation ratio below is ignored and the training data is not split.</p>")
-            demo_btn=gr.Button("🎯 Load Demo",variant="secondary",size="sm")
+            vr_in=gr.Slider(minimum=0,maximum=50,step=5,value=15,label="Validation ratio (%)",interactive=True)
             scan_d=gr.Button("📂 Load folder",variant="secondary")
 
             # ---- YOLO preprocess (pre-crop) ----
@@ -3184,12 +3273,15 @@ with gr.Blocks(title="Training", theme=YELLOW_THEME, css=CUSTOM_CSS) as demo:
         with gr.Column(scale=1, min_width=280):
             gr.Markdown("### ③ Train")
             with gr.Group():
-                vr_in=gr.Slider(minimum=0,maximum=50,step=5,value=15,label="Validation ratio (%)",interactive=True)
                 with gr.Row():
                     ep_in=gr.Number(label="Epochs",value=5,precision=0)
-                    bs_in=gr.Number(label="Batch",value=8,precision=0)
-                with gr.Row():
                     lr_in=gr.Textbox(label="LR",value="3.8e-5")
+                cache_local_cb=gr.Checkbox(label="Cache videos to local disk before training",value=True,
+                    info="Copy from Drive to /content first (5-30× faster reads). Progress shown when training starts.")
+
+            # Settings most people never change — folded away by default.
+            with gr.Accordion("⚙️ Advanced settings", open=False):
+                bs_in=gr.Number(label="Batch",value=8,precision=0)
                 win_info_html=gr.HTML(window_info_html(0))
                 skip_in=gr.Dropdown(label="Frame skip",choices=list(FRAME_SKIP_CHOICES),value=0,interactive=True,
                                     info="Frames skipped between sampled frames (0 = consecutive). Saved into the model config.")
@@ -3199,8 +3291,6 @@ with gr.Blocks(title="Training", theme=YELLOW_THEME, css=CUSTOM_CSS) as demo:
                 nw_in=gr.Slider(minimum=0,maximum=8,step=1,value=2,
                                 label="DataLoader workers",
                                 info="0 = single process (safest, slowest). 2 = good for Colab. 4+ may crash with large videos.")
-                cache_local_cb=gr.Checkbox(label="Cache videos to local disk before training",value=True,
-                    info="Copy from Drive to /content first (5-30× faster reads). Progress shown when training starts.")
 
             with gr.Accordion("🎨 Augmentation", open=False):
                 gr.Markdown("**Spatial** — applied to the whole window consistently")
@@ -3243,9 +3333,12 @@ with gr.Blocks(title="Training", theme=YELLOW_THEME, css=CUSTOM_CSS) as demo:
             with gr.Row():
                 train_btn=gr.Button("🚀 Start training",variant="primary",size="lg")
                 cancel_btn=gr.Button("⛔ Cancel training",variant="stop",size="lg")
+            # Errors from Start training and the finished-training summary
+            # (where the model was saved) appear right here, by the buttons.
+            train_msg=gr.HTML("")
             gr.Markdown("---")
             gr.Markdown("### ④ Validation results")
-            with gr.Tabs():
+            with gr.Tabs(elem_id="val_tabs"):
                 with gr.Tab("Per-epoch"):
                     val_html=gr.HTML("<p style='color:#aaa;'>Training not started</p>")
                 with gr.Tab("Threshold"):
@@ -3277,7 +3370,8 @@ with gr.Blocks(title="Training", theme=YELLOW_THEME, css=CUSTOM_CSS) as demo:
     # Install the mapper behaviour once the page is ready
     demo.load(None, None, None, js=MAPPER_JS)
     demo.load(list_models,[repo_in],[model_dd,model_st])
-    load_btn.click(load_pretrained,[repo_in,model_dd],[model_st])
+    # A reloaded page shows every checkbox unticked — reset the matching state.
+    demo.load(on_page_open,[vr_in,val_seed_in],None)
 
     # Scan outputs: status, dist, nav, N dropdown updates, vid_dd, img, info, tl, scrubber, cursor, vid_list, summary
     scan_outputs = [scan_st, label_dist_html, nav_md, *map_dds, vid_dd,
@@ -3337,7 +3431,7 @@ with gr.Blocks(title="Training", theme=YELLOW_THEME, css=CUSTOM_CSS) as demo:
                    ).then(build_aug_preview_html, _aug_prev_inputs, aug_preview_html)
 
     # Load folder → scan user's own directories
-    scan_d.click(do_scan_and_preview, [vdir_in, ldir_in, vr_in, val_seed_in, head_mode_dd, *map_dds], scan_outputs
+    scan_d.click(load_folder, [vdir_in, ldir_in, vr_in, val_seed_in, head_mode_dd, *map_dds], scan_outputs
                  ).then(_initialize_excluded_choices,
                         [head_mode_dd, *map_dds, aug_excluded_in], aug_excluded_in
                  ).then(apply_pending_cfg_map, [head_mode_dd, *map_dds],
@@ -3355,6 +3449,22 @@ with gr.Blocks(title="Training", theme=YELLOW_THEME, css=CUSTOM_CSS) as demo:
     # Head mode is a real user action.  Keep its dependent updates in one
     # serial chain so old and new mapping states cannot finish out of order.
     head_mode_dd.input(
+        on_head_mode_change, [head_mode_dd, *map_dds], map_change_outputs
+    ).then(
+        _update_excluded_choices,
+        [head_mode_dd, *map_dds, aug_excluded_in], aug_excluded_in
+    ).then(
+        _seed_mapper, [head_mode_dd, *map_dds], lm_seed
+    ).then(
+        build_aug_preview_html, _aug_prev_inputs, aug_preview_html
+    )
+
+    # Picking a base model loads it immediately (no separate Load button).
+    # A built-in backbone flips Head type to New head, so the same refresh
+    # chain as a manual Head type change follows.
+    model_dd.input(
+        on_model_selected, [repo_in, model_dd, head_mode_dd], [model_st, head_mode_dd]
+    ).then(
         on_head_mode_change, [head_mode_dd, *map_dds], map_change_outputs
     ).then(
         _update_excluded_choices,
@@ -3466,7 +3576,7 @@ with gr.Blocks(title="Training", theme=YELLOW_THEME, css=CUSTOM_CSS) as demo:
                      aug_rot_in,aug_brightness_in,aug_contrast_in,aug_saturation_in,
                      aug_mult_in,aug_excluded_in,
                      *map_dds],
-                    [progress_html,val_html]) \
+                    [progress_html,val_html,train_msg]) \
              .then(refresh_threshold_epochs, None, [thr_epoch_dd]) \
              .then(build_threshold_table, [thr_epoch_dd, thr_steps], [thr_html]) \
              .then(refresh_threshold_epochs, None, [eth_epoch_dd]) \
